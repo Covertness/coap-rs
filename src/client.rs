@@ -748,7 +748,7 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
             register_packet.message.header.message_id = self.gen_message_id();
         }
         if register_packet.message.get_token().is_empty() {
-            register_packet.message.set_token(self.gen_token());
+            register_packet.message.set_token(self.gen_token().await);
         }
         register_packet.set_observe_flag(ObserveOption::Register);
 
@@ -894,7 +894,7 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
                         });
                         // Use a different token for the short-lived blockwise continuation to avoid
                         // interfering with the long-lived observe mapping keyed by the original token.
-                        request.message.set_token(self.gen_token());
+                        request.message.set_token(self.gen_token().await);
                         request.message.header.message_id = self.gen_message_id();
                         request.message.clear_option(CoapOption::Observe);
                         request.message.clear_option(CoapOption::Block2);
@@ -1212,8 +1212,15 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn gen_token(&self) -> Vec<u8> {
-        rand::random::<u16>().to_be_bytes().to_vec()
+    /// Generates a random token that isn't already used by a request in flight.
+    async fn gen_token(&self) -> Vec<u8> {
+        let outgoing = self.transport.synchronizer.outgoing.lock().await;
+        loop {
+            let token = rand::random::<u16>().to_be_bytes().to_vec();
+            if !outgoing.contains_key(&token) {
+                return token;
+            }
+        }
     }
 
     fn intercept_response(
@@ -2246,6 +2253,23 @@ mod test {
 
         (tx, CoAPClient::from_transport(transport))
     }
+    #[tokio::test]
+    async fn test_gen_token_skips_tokens_in_flight() {
+        let client = UdpCoAPClient::new(("127.0.0.1", 5683)).await.unwrap();
+        let (sender, _rx) = unbounded_channel();
+        // Every token but one is in flight
+        let free = vec![0xab, 0xcd];
+        let mut outgoing = client.transport.synchronizer.outgoing.lock().await;
+        for token in 0..=u16::MAX {
+            let token = token.to_be_bytes().to_vec();
+            if token != free {
+                outgoing.insert(token, sender.clone());
+            }
+        }
+        drop(outgoing);
+        assert_eq!(client.gen_token().await, free);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_synchronizer_receive_error() {
         let server_port = server::test::spawn_server("127.0.0.1:0", wait_handler)
