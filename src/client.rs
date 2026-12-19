@@ -1450,8 +1450,45 @@ mod test {
         assert_eq!(error.kind(), ErrorKind::Other);
     }
 
+    /// Local stand-in for the coap.me endpoints used by the tests below.
+    ///
+    /// Allows tests to run locally, without a network connection to the public coap.me server.
+    async fn coap_me_handler(
+        mut req: Box<CoapRequest<SocketAddr>>,
+    ) -> Box<CoapRequest<SocketAddr>> {
+        let path = req.get_path();
+        let method = *req.get_method();
+        if let Some(ref mut response) = req.response {
+            let (status, payload): (Status, &[u8]) = match (method, path.as_str()) {
+                (Method::Get, "hello") => (Status::Content, b"world"),
+                (Method::Post, "validate") => (Status::Changed, b"POST OK"),
+                (Method::Put, "create1") => (Status::Created, b"Created"),
+                (Method::Delete, "validate") => (Status::Deleted, b"DELETE OK"),
+                (Method::Post | Method::Put, "large-create") => (Status::Created, b""),
+                _ => (Status::NotFound, b""),
+            };
+            response.set_status(status);
+            response.message.clear_option(CoapOption::Block1);
+            response.message.payload = payload.to_vec();
+        }
+        req
+    }
+
     #[tokio::test]
     async fn test_get_url() {
+        let server_port = spawn_server("127.0.0.1:0", coap_me_handler)
+            .recv()
+            .await
+            .unwrap();
+        let resp = UdpCoAPClient::get(&format!("coap://127.0.0.1:{}/hello", server_port))
+            .await
+            .unwrap();
+        assert_eq!(resp.message.payload, b"world".to_vec());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires network access to the public coap.me server"]
+    async fn test_get_url_coap_me() {
         let resp = UdpCoAPClient::get("coap://coap.me:5683/hello")
             .await
             .unwrap();
@@ -1476,8 +1513,12 @@ mod test {
 
     #[tokio::test]
     async fn test_get() {
-        let domain = "coap.me";
-        let client = UdpCoAPClient::new((domain, 5683)).await.unwrap();
+        let server_port = spawn_server("127.0.0.1:0", coap_me_handler)
+            .recv()
+            .await
+            .unwrap();
+        let domain = "127.0.0.1";
+        let client = UdpCoAPClient::new((domain, server_port)).await.unwrap();
         let resp = client
             .send(
                 RequestBuilder::request_path(
@@ -1495,20 +1536,25 @@ mod test {
     }
     #[tokio::test]
     async fn test_post_url() {
-        let resp = UdpCoAPClient::post("coap://coap.me:5683/validate", b"world".to_vec())
+        let server_port = spawn_server("127.0.0.1:0", coap_me_handler)
+            .recv()
             .await
             .unwrap();
+        let url = format!("coap://127.0.0.1:{}/validate", server_port);
+        let resp = UdpCoAPClient::post(&url, b"world".to_vec()).await.unwrap();
         assert_eq!(resp.message.payload, b"POST OK".to_vec());
-        let resp = UdpCoAPClient::post("coap://coap.me:5683/validate", b"test".to_vec())
-            .await
-            .unwrap();
+        let resp = UdpCoAPClient::post(&url, b"test".to_vec()).await.unwrap();
         assert_eq!(resp.message.payload, b"POST OK".to_vec());
     }
 
     #[tokio::test]
     async fn test_post() {
-        let domain = "coap.me";
-        let client = UdpCoAPClient::new((domain, 5683)).await.unwrap();
+        let server_port = spawn_server("127.0.0.1:0", coap_me_handler)
+            .recv()
+            .await
+            .unwrap();
+        let domain = "127.0.0.1";
+        let client = UdpCoAPClient::new((domain, server_port)).await.unwrap();
         let resp = client
             .send(
                 RequestBuilder::request_path(
@@ -1527,20 +1573,25 @@ mod test {
 
     #[tokio::test]
     async fn test_put_url() {
-        let resp = UdpCoAPClient::put("coap://coap.me:5683/create1", b"world".to_vec())
+        let server_port = spawn_server("127.0.0.1:0", coap_me_handler)
+            .recv()
             .await
             .unwrap();
+        let url = format!("coap://127.0.0.1:{}/create1", server_port);
+        let resp = UdpCoAPClient::put(&url, b"world".to_vec()).await.unwrap();
         assert_eq!(resp.message.payload, b"Created".to_vec());
-        let resp = UdpCoAPClient::put("coap://coap.me:5683/create1", b"test".to_vec())
-            .await
-            .unwrap();
+        let resp = UdpCoAPClient::put(&url, b"test".to_vec()).await.unwrap();
         assert_eq!(resp.message.payload, b"Created".to_vec());
     }
 
     #[tokio::test]
     async fn test_put() {
-        let domain = "coap.me";
-        let client = UdpCoAPClient::new((domain, 5683)).await.unwrap();
+        let server_port = spawn_server("127.0.0.1:0", coap_me_handler)
+            .recv()
+            .await
+            .unwrap();
+        let domain = "127.0.0.1";
+        let client = UdpCoAPClient::new((domain, server_port)).await.unwrap();
         let resp = client
             .send(
                 RequestBuilder::new("/create1", Method::Put)
@@ -1555,20 +1606,25 @@ mod test {
 
     #[tokio::test]
     async fn test_delete_url() {
-        let resp = UdpCoAPClient::delete("coap://coap.me:5683/validate")
+        let server_port = spawn_server("127.0.0.1:0", coap_me_handler)
+            .recv()
             .await
             .unwrap();
+        let url = format!("coap://127.0.0.1:{}/validate", server_port);
+        let resp = UdpCoAPClient::delete(&url).await.unwrap();
         assert_eq!(resp.message.payload, b"DELETE OK".to_vec());
-        let resp = UdpCoAPClient::delete("coap://coap.me:5683/validate")
-            .await
-            .unwrap();
+        let resp = UdpCoAPClient::delete(&url).await.unwrap();
         assert_eq!(resp.message.payload, b"DELETE OK".to_vec());
     }
 
     #[tokio::test]
     async fn test_delete() {
-        let domain = "coap.me";
-        let client = UdpCoAPClient::new((domain, 5683)).await.unwrap();
+        let server_port = spawn_server("127.0.0.1:0", coap_me_handler)
+            .recv()
+            .await
+            .unwrap();
+        let domain = "127.0.0.1";
+        let client = UdpCoAPClient::new((domain, server_port)).await.unwrap();
         let resp = client
             .send(
                 RequestBuilder::new("/validate", Method::Delete)
@@ -1582,7 +1638,13 @@ mod test {
 
     #[tokio::test]
     async fn test_set_broadcast() {
-        let client = UdpCoAPClient::new(("127.0.0.1", 5683)).await.unwrap();
+        let server_port = spawn_server("127.0.0.1:0", coap_me_handler)
+            .recv()
+            .await
+            .unwrap();
+        let client = UdpCoAPClient::new(("127.0.0.1", server_port))
+            .await
+            .unwrap();
         assert!(client.set_broadcast(true).is_ok());
         assert!(client.set_broadcast(false).is_ok());
     }
@@ -1896,6 +1958,7 @@ mod test {
     }
 
     #[tokio::test]
+    #[ignore = "requires a multicast-capable network interface"]
     async fn test_send_all_coap() {
         // prepare the Non-confirmable request with the broadcast message
         let mut request: CoapRequest<SocketAddr> = CoapRequest::new();
@@ -1912,18 +1975,20 @@ mod test {
     }
     #[tokio::test]
     async fn test_change_block_option() {
-        // this test is a little finnicky because it relies on the configuration
-        // of the reception endpoint. It tries to send a payload larger than the
-        // default using a block option, this request is expected to fail because
-        // the endpoint does not support block requests. Afterwards, we change the
-        // maximum block size and thus expect the request to work.
+        // The local handler does not reassemble block1 transfers, so the first
+        // request (sent in blocks) is expected to fail. After raising the block
+        // size, the payload fits in one request and succeeds.
         const PAYLOAD_STR: &str = "this is a payload";
         let mut large_payload = vec![];
         while large_payload.len() < 1024 {
             large_payload.extend_from_slice(PAYLOAD_STR.as_bytes());
         }
-        let domain = "coap.me";
-        let mut client = UdpCoAPClient::new((domain, 5683)).await.unwrap();
+        let server_port = spawn_server("127.0.0.1:0", coap_me_handler)
+            .recv()
+            .await
+            .unwrap();
+        let domain = "127.0.0.1";
+        let mut client = UdpCoAPClient::new((domain, server_port)).await.unwrap();
         let resp = client
             .send(
                 RequestBuilder::new("/large-create", Method::Put)

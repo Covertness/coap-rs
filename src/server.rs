@@ -507,6 +507,11 @@ pub mod test {
     use std::str;
     use std::time::Duration;
 
+    /// Run a local, independent CoAP server for testing purposes.
+    /// The `ip` lets you specify the IP address to bind the server to.
+    ///
+    /// Setting the `ip` to `127.0.0.1:0` will bind the server to the local loopback interface.
+    /// Leaving the port as 0 will let the OS choose an available port.
     pub fn spawn_server<
         F: Fn(Box<CoapRequest<SocketAddr>>) -> HandlerRet + Send + Sync + 'static,
         HandlerRet,
@@ -849,6 +854,7 @@ pub mod test {
     }
 
     #[tokio::test]
+    #[ignore = "requires a multicast-capable network interface"]
     async fn multicast_server_all_coap() {
         // segment not relevant with IPv4
         let segment = 0x0;
