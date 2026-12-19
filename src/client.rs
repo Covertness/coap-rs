@@ -2200,6 +2200,36 @@ mod test {
         assert!(req.is_err());
     }
 
+    #[tokio::test]
+    async fn test_send_overwrites_caller_message_id_from_zero_counter() {
+        let (message_id_tx, mut message_id_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server_port = spawn_server("127.0.0.1:0", move |req| {
+            let message_id_tx = message_id_tx.clone();
+            async move {
+                message_id_tx.send(req.message.header.message_id).unwrap();
+                req
+            }
+        })
+        .recv()
+        .await
+        .unwrap();
+
+        let server_addr = format!("127.0.0.1:{}", server_port);
+        let client = UdpCoAPClient::new(&server_addr).await.unwrap();
+        client.message_id.store(0, Ordering::Relaxed); // Impose a zero message ID counter.
+
+        // Check that the send message has 0 and then 1...
+        for (caller_message_id, expected_message_id) in [(123, 0), (456, 1)] {
+            let mut request = RequestBuilder::new("/test", Method::Get)
+                .domain(server_addr.clone())
+                .build();
+            request.message.header.message_id = caller_message_id;
+
+            client.send(request).await.unwrap();
+            assert_eq!(message_id_rx.recv().await.unwrap(), expected_message_id);
+        }
+    }
+
     async fn do_wait_request<T: ClientTransport + 'static>(
         client: Arc<CoAPClient<T>>,
         path: &str,
