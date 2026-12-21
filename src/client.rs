@@ -1214,11 +1214,15 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
 
     /// Generates a random token that isn't already used by a request in flight.
     async fn gen_token(&self) -> Vec<u8> {
+        self.gen_token_with(rand::random).await
+    }
+
+    async fn gen_token_with(&self, mut next_token: impl FnMut() -> [u8; 8]) -> Vec<u8> {
         let outgoing = self.transport.synchronizer.outgoing.lock().await;
         loop {
-            let token = rand::random::<u16>().to_be_bytes().to_vec();
-            if !outgoing.contains_key(&token) {
-                return token;
+            let token = next_token();
+            if !outgoing.contains_key(token.as_slice()) {
+                return token.to_vec();
             }
         }
     }
@@ -2253,21 +2257,28 @@ mod test {
 
         (tx, CoAPClient::from_transport(transport))
     }
+
+    #[tokio::test]
+    async fn test_gen_token_is_eight_bytes() {
+        let client = UdpCoAPClient::new(("127.0.0.1", 5683)).await.unwrap();
+        assert_eq!(client.gen_token().await.len(), 8);
+    }
+
     #[tokio::test]
     async fn test_gen_token_skips_tokens_in_flight() {
         let client = UdpCoAPClient::new(("127.0.0.1", 5683)).await.unwrap();
         let (sender, _rx) = unbounded_channel();
-        // Every token but one is in flight
-        let free = vec![0xab, 0xcd];
-        let mut outgoing = client.transport.synchronizer.outgoing.lock().await;
-        for token in 0..=u16::MAX {
-            let token = token.to_be_bytes().to_vec();
-            if token != free {
-                outgoing.insert(token, sender.clone());
-            }
-        }
-        drop(outgoing);
-        assert_eq!(client.gen_token().await, free);
+        let in_flight = [0xab; 8];
+        let free = [0xcd; 8];
+        client
+            .transport
+            .synchronizer
+            .set_sender(in_flight.to_vec(), sender)
+            .await;
+
+        let mut candidates = [in_flight, free].into_iter();
+        let token = client.gen_token_with(|| candidates.next().unwrap()).await;
+        assert_eq!(token, free);
     }
 
     #[tokio::test(flavor = "multi_thread")]
