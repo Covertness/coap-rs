@@ -355,6 +355,10 @@ pub type UdpCoAPClient = CoAPClient<UdpTransport>;
 pub struct CoAPClient<T: ClientTransport> {
     transport: CoapClientTransport<T>,
     block1_size: usize,
+    /// Tracks the message id to use for this client.
+    ///
+    /// The message id is randomised at the creation of the client
+    /// and incremented for each new message.
     message_id: Arc<AtomicU16>,
 }
 
@@ -368,7 +372,7 @@ impl<T: ClientTransport> Clone for CoAPClient<T> {
     }
 }
 
-/// a receiver used whenever you have a use case involving multiple responses to a single request
+/// A receiver used whenever you have a use case involving multiple responses to a single request.
 pub struct MessageReceiver {
     synchronizer: TransportSynchronizer,
     receiver: UnboundedReceiver<IoResult<Packet>>,
@@ -497,14 +501,14 @@ impl UdpCoAPClient {
     }
 
     /// Send a multicast request to multiple devices.
+    ///
+    /// The message ID of `request` is always overwritten with a newly generated one.
     pub async fn send_multicast(
         &self,
         request: &mut CoapRequest<SocketAddr>,
         addr: &SocketAddr,
     ) -> IoResult<()> {
-        if 0 == request.message.header.message_id {
-            request.message.header.message_id = self.gen_message_id();
-        }
+        request.message.header.message_id = self.gen_message_id();
         match request.message.to_bytes() {
             Ok(bytes) => {
                 let size = self
@@ -585,7 +589,6 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
     pub fn from_transport(transport: T) -> Self {
         let synchronizer = TransportSynchronizer::new();
         let transport_arc = Arc::new(transport);
-        let message_id: u16 = rand::random();
         // spawn receive loop to handle responses
         tokio::spawn(receive_loop(
             Arc::downgrade(&transport_arc),
@@ -594,7 +597,9 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
         CoAPClient {
             transport: CoapClientTransport::from_transport(transport_arc.clone(), synchronizer),
             block1_size: Self::MAX_PAYLOAD_BLOCK,
-            message_id: Arc::new(AtomicU16::new(message_id)),
+            // The initial message id to use for this client is randomised.
+            // See https://datatracker.ietf.org/doc/html/rfc7252#section-4.4
+            message_id: Arc::new(AtomicU16::new(rand::random())),
         }
     }
     /// Execute a single get request with a coap url
@@ -744,9 +749,7 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
     ) -> IoResult<oneshot::Sender<ObserveMessage>> {
         let this = self.clone();
         let mut register_packet = request.clone();
-        if 0 == register_packet.message.header.message_id {
-            register_packet.message.header.message_id = self.gen_message_id();
-        }
+        register_packet.message.header.message_id = self.gen_message_id();
         if register_packet.message.get_token().is_empty() {
             register_packet.message.set_token(self.gen_token());
         }
@@ -960,9 +963,7 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
     async fn send_request(&self, request: &mut CoapRequest<SocketAddr>) -> IoResult<CoapResponse> {
         let request_length = request.message.payload.len();
         if request_length <= self.block1_size {
-            if 0 == request.message.header.message_id {
-                request.message.header.message_id = self.gen_message_id();
-            }
+            request.message.header.message_id = self.gen_message_id();
             return self.send_single_request(request).await;
         }
         let payload = std::mem::take(&mut request.message.payload);
@@ -2197,6 +2198,36 @@ mod test {
 
         let req = client.send(request).await;
         assert!(req.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_send_overwrites_caller_message_id_from_zero_counter() {
+        let (message_id_tx, mut message_id_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server_port = spawn_server("127.0.0.1:0", move |req| {
+            let message_id_tx = message_id_tx.clone();
+            async move {
+                message_id_tx.send(req.message.header.message_id).unwrap();
+                req
+            }
+        })
+        .recv()
+        .await
+        .unwrap();
+
+        let server_addr = format!("127.0.0.1:{}", server_port);
+        let client = UdpCoAPClient::new(&server_addr).await.unwrap();
+        client.message_id.store(0, Ordering::Relaxed); // Impose a zero message ID counter.
+
+        // Check that the send message has 0 and then 1...
+        for (caller_message_id, expected_message_id) in [(123, 0), (456, 1)] {
+            let mut request = RequestBuilder::new("/test", Method::Get)
+                .domain(server_addr.clone())
+                .build();
+            request.message.header.message_id = caller_message_id;
+
+            client.send(request).await.unwrap();
+            assert_eq!(message_id_rx.recv().await.unwrap(), expected_message_id);
+        }
     }
 
     async fn do_wait_request<T: ClientTransport + 'static>(
