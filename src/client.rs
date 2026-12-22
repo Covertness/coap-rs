@@ -751,7 +751,7 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
         let mut register_packet = request.clone();
         register_packet.message.header.message_id = self.gen_message_id();
         if register_packet.message.get_token().is_empty() {
-            register_packet.message.set_token(self.gen_token());
+            register_packet.message.set_token(self.gen_token().await);
         }
         register_packet.set_observe_flag(ObserveOption::Register);
 
@@ -897,7 +897,7 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
                         });
                         // Use a different token for the short-lived blockwise continuation to avoid
                         // interfering with the long-lived observe mapping keyed by the original token.
-                        request.message.set_token(self.gen_token());
+                        request.message.set_token(self.gen_token().await);
                         request.message.header.message_id = self.gen_message_id();
                         request.message.clear_option(CoapOption::Observe);
                         request.message.clear_option(CoapOption::Block2);
@@ -1213,8 +1213,19 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn gen_token(&self) -> Vec<u8> {
-        rand::random::<u16>().to_be_bytes().to_vec()
+    /// Generates a random token that isn't already used by a request in flight.
+    async fn gen_token(&self) -> Vec<u8> {
+        self.gen_token_with(rand::random).await
+    }
+
+    async fn gen_token_with(&self, mut next_token: impl FnMut() -> [u8; 8]) -> Vec<u8> {
+        let outgoing = self.transport.synchronizer.outgoing.lock().await;
+        loop {
+            let token = next_token();
+            if !outgoing.contains_key(token.as_slice()) {
+                return token.to_vec();
+            }
+        }
     }
 
     fn intercept_response(
@@ -2342,6 +2353,30 @@ mod test {
 
         (tx, CoAPClient::from_transport(transport))
     }
+
+    #[tokio::test]
+    async fn test_gen_token_is_eight_bytes() {
+        let client = UdpCoAPClient::new(("127.0.0.1", 5683)).await.unwrap();
+        assert_eq!(client.gen_token().await.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn test_gen_token_skips_tokens_in_flight() {
+        let client = UdpCoAPClient::new(("127.0.0.1", 5683)).await.unwrap();
+        let (sender, _rx) = unbounded_channel();
+        let in_flight = [0xab; 8];
+        let free = [0xcd; 8];
+        client
+            .transport
+            .synchronizer
+            .set_sender(in_flight.to_vec(), sender)
+            .await;
+
+        let mut candidates = [in_flight, free].into_iter();
+        let token = client.gen_token_with(|| candidates.next().unwrap()).await;
+        assert_eq!(token, free);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_synchronizer_receive_error() {
         let server_port = server::test::spawn_server("127.0.0.1:0", wait_handler)
