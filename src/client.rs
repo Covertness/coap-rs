@@ -1037,8 +1037,24 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
 
     /// Receive a response support block-wise.
     async fn receive(&self, request: &mut CoapRequest<SocketAddr>) -> IoResult<CoapResponse> {
+        fn etag(request: &CoapRequest<SocketAddr>) -> Option<&Vec<u8>> {
+            let response = request.response.as_ref()?;
+            response.message.get_option(CoapOption::ETag)?.front()
+        }
+
         let mut block2_state = BlockState::default();
+        let first_etag = etag(request).cloned();
         loop {
+            // Blocks of different representations must not be combined
+            // (RFC 7959, section 2.4).
+            if let (Some(first), Some(current)) = (&first_etag, etag(request)) {
+                if first != current {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "ETag mismatch: resource changed during block transfer",
+                    ));
+                }
+            }
             match Self::intercept_response(request, &mut block2_state) {
                 Ok(true) => {
                     request.message.header.message_id = self.gen_message_id();
@@ -2987,5 +3003,73 @@ mod test {
             "recv() must return an error rather than panicking when a scripted \
              response does not fit the caller's buffer, got: {result:?}"
         );
+    }
+
+    /// Answers every datagram with the messages that `reply` returns.
+    async fn spawn_peer(
+        mut reply: impl FnMut(Message) -> Vec<Message> + Send + 'static,
+    ) -> SocketAddr {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0; 65535];
+            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                for message in reply(Message::from_bytes(&buf[..n]).unwrap()) {
+                    let bytes = message.to_bytes_unlimited().unwrap();
+                    socket.send_to(&bytes, from).await.unwrap();
+                }
+            }
+        });
+        addr
+    }
+
+    fn piggybacked(request: &Message, payload: Vec<u8>) -> Message {
+        let mut message = Message::new();
+        message.header.set_type(MessageType::Acknowledgement);
+        message.header.code = MessageClass::Response(Status::Content);
+        message.header.message_id = request.header.message_id;
+        message.set_token(request.get_token().to_vec());
+        message.payload = payload;
+        message
+    }
+
+    fn block2(request: &Message) -> usize {
+        request
+            .get_first_option_as::<BlockValue>(CoapOption::Block2)
+            .map_or(0, |block| block.unwrap().num as usize)
+    }
+
+    async fn get(peer: SocketAddr) -> IoResult<CoapResponse> {
+        let client = UdpCoAPClient::new(peer).await.unwrap();
+        client
+            .send(RequestBuilder::new("/r", Method::Get).build())
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_resource_change_during_block_transfer_is_an_error() {
+        for (second_etag, ok) in [(Some(b"1"), true), (None, true), (Some(b"2"), false)] {
+            let peer = spawn_peer(move |request| {
+                let num = block2(&request);
+                let mut reply = piggybacked(&request, vec![num as u8; 64]);
+                let block = BlockValue::new(num, num == 0, 64).unwrap();
+                reply.add_option_as(CoapOption::Block2, block);
+                if let Some(etag) = if num == 0 { Some(b"1") } else { second_etag } {
+                    reply.add_option(CoapOption::ETag, etag.to_vec());
+                }
+                vec![reply]
+            })
+            .await;
+            match get(peer).await {
+                Ok(response) => {
+                    assert!(ok, "blocks with different ETags were combined");
+                    assert_eq!(response.message.payload.len(), 128);
+                }
+                Err(e) => {
+                    assert!(!ok, "{e}");
+                    assert_eq!(e.kind(), ErrorKind::InvalidData);
+                }
+            }
+        }
     }
 }
