@@ -290,8 +290,25 @@ impl<T: ClientTransport> CoapClientTransport<T> {
     ) -> IoResult<Packet> {
         let bytes = Self::encode_message(&msg.message)?;
         self.transport.send(&bytes).await?;
+        // The token is the same for all blocks of a transfer, so a duplicate of
+        // an earlier piggybacked response is only recognizable by its message ID.
+        let receive_reply = async {
+            loop {
+                let received = receiver.recv().await;
+                if let Some(Ok(packet)) = &received {
+                    let header = &packet.message.header;
+                    if header.get_type() == MessageType::Acknowledgement
+                        && header.message_id != msg.message.header.message_id
+                    {
+                        debug!("ignoring ACK for message ID {}", header.message_id);
+                        continue;
+                    }
+                }
+                return received;
+            }
+        };
         let try_receive: Result<Option<Result<Packet, Error>>, tokio::time::error::Elapsed> =
-            time::timeout(timeout, receiver.recv()).await;
+            time::timeout(timeout, receive_reply).await;
         if let Ok(Some(res)) = try_receive {
             return res;
         }
@@ -2987,5 +3004,67 @@ mod test {
             "recv() must return an error rather than panicking when a scripted \
              response does not fit the caller's buffer, got: {result:?}"
         );
+    }
+
+    /// Answers every datagram with the messages that `reply` returns.
+    async fn spawn_peer(
+        mut reply: impl FnMut(Message) -> Vec<Message> + Send + 'static,
+    ) -> SocketAddr {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0; 65535];
+            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                for message in reply(Message::from_bytes(&buf[..n]).unwrap()) {
+                    let bytes = message.to_bytes_unlimited().unwrap();
+                    socket.send_to(&bytes, from).await.unwrap();
+                }
+            }
+        });
+        addr
+    }
+
+    fn piggybacked(request: &Message, payload: Vec<u8>) -> Message {
+        let mut message = Message::new();
+        message.header.set_type(MessageType::Acknowledgement);
+        message.header.code = MessageClass::Response(Status::Content);
+        message.header.message_id = request.header.message_id;
+        message.set_token(request.get_token().to_vec());
+        message.payload = payload;
+        message
+    }
+
+    fn block2(request: &Message) -> usize {
+        request
+            .get_first_option_as::<BlockValue>(CoapOption::Block2)
+            .map_or(0, |block| block.unwrap().num as usize)
+    }
+
+    async fn get(peer: SocketAddr) -> IoResult<CoapResponse> {
+        let client = UdpCoAPClient::new(peer).await.unwrap();
+        client
+            .send(RequestBuilder::new("/r", Method::Get).build())
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_late_duplicate_ack_does_not_end_block_transfer() {
+        let mut previous = None;
+        let peer = spawn_peer(move |request| {
+            let num = block2(&request);
+            let mut reply = piggybacked(&request, vec![num as u8; 64]);
+            let block = BlockValue::new(num, num < 2, 64).unwrap();
+            reply.add_option_as(CoapOption::Block2, block);
+            // The previous response arrives once more, before the new one.
+            previous
+                .replace(reply.clone())
+                .into_iter()
+                .chain([reply])
+                .collect()
+        })
+        .await;
+        let response = get(peer).await.unwrap();
+        let expected = [[0; 64], [1; 64], [2; 64]].concat();
+        assert_eq!(response.message.payload, expected);
     }
 }
