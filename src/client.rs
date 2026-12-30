@@ -967,12 +967,17 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
             return self.send_single_request(request).await;
         }
         let payload = std::mem::take(&mut request.message.payload);
-        let mut it = payload.chunks(self.block1_size).enumerate().peekable();
+        // The size of a block is a power of two, so the configured size may
+        // have to be rounded down.
+        let block_size = BlockValue::new(0, true, self.block1_size)
+            .map_err(|_| Error::other("could not set block size"))?
+            .size();
+        let mut it = payload.chunks(block_size).enumerate().peekable();
         let mut result = Err(Error::other("unknown error occurred"));
 
         while let Some((idx, elem)) = it.next() {
             let more_blocks = it.peek().is_some();
-            let block = BlockValue::new(idx, more_blocks, self.block1_size)
+            let block = BlockValue::new(idx, more_blocks, block_size)
                 .map_err(|_| Error::other("could not set block size"))?;
 
             request.message.clear_option(CoapOption::Block1);
@@ -1136,7 +1141,10 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
         self.transport.retries = num_retries;
     }
 
-    /// Set the maximum size for a block1 request. Default is 1024 bytes
+    /// Set the maximum size for a block1 request. Default is 1024 bytes.
+    ///
+    /// Larger payloads are sent in blocks, whose size is this value rounded
+    /// down to a power of two.
     pub fn set_block1_size(&mut self, block1_max_bytes: usize) {
         self.block1_size = block1_max_bytes;
     }
@@ -2987,5 +2995,81 @@ mod test {
             "recv() must return an error rather than panicking when a scripted \
              response does not fit the caller's buffer, got: {result:?}"
         );
+    }
+
+    /// Answers every datagram with the messages that `reply` returns.
+    async fn spawn_peer(
+        mut reply: impl FnMut(Message) -> Vec<Message> + Send + 'static,
+    ) -> SocketAddr {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0; 65535];
+            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                for message in reply(Message::from_bytes(&buf[..n]).unwrap()) {
+                    let bytes = message.to_bytes_unlimited().unwrap();
+                    socket.send_to(&bytes, from).await.unwrap();
+                }
+            }
+        });
+        addr
+    }
+
+    fn piggybacked(request: &Message, payload: Vec<u8>) -> Message {
+        let mut message = Message::new();
+        message.header.set_type(MessageType::Acknowledgement);
+        message.header.code = MessageClass::Response(Status::Content);
+        message.header.message_id = request.header.message_id;
+        message.set_token(request.get_token().to_vec());
+        message.payload = payload;
+        message
+    }
+
+    fn block2(request: &Message) -> usize {
+        request
+            .get_first_option_as::<BlockValue>(CoapOption::Block2)
+            .map_or(0, |block| block.unwrap().num as usize)
+    }
+
+    async fn get(peer: SocketAddr) -> IoResult<CoapResponse> {
+        let client = UdpCoAPClient::new(peer).await.unwrap();
+        client
+            .send(RequestBuilder::new("/r", Method::Get).build())
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_block1_size_is_rounded_down() {
+        for (configured, block_size) in [(1000, 512), (512, 512), (127, 64), (16, 16)] {
+            let (tx, mut rx) = unbounded_channel();
+            let peer = spawn_peer(move |request| {
+                let block = request
+                    .get_first_option_as::<BlockValue>(CoapOption::Block1)
+                    .unwrap()
+                    .unwrap();
+                tx.send((block.num as usize * block.size(), request.payload.clone()))
+                    .unwrap();
+                let mut reply = piggybacked(&request, vec![]);
+                if block.more {
+                    assert_eq!(request.payload.len(), block_size);
+                    reply.header.code = MessageClass::Response(Status::Continue);
+                }
+                reply.add_option_as(CoapOption::Block1, block);
+                vec![reply]
+            })
+            .await;
+            let payload: Vec<u8> = (0..3000).map(|i| (i / 8) as u8).collect();
+            let mut client = UdpCoAPClient::new(peer).await.unwrap();
+            client.set_block1_size(configured);
+            let request = RequestBuilder::new("/r", Method::Put).data(Some(payload.clone()));
+            client.send(request.build()).await.unwrap();
+
+            let mut received = vec![];
+            while let Ok((offset, block)) = rx.try_recv() {
+                assert_eq!(offset, received.len());
+                received.extend(block);
+            }
+            assert_eq!(received, payload);
+        }
     }
 }
