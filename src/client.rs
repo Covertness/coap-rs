@@ -3025,19 +3025,6 @@ mod test {
         message
     }
 
-    fn block2(request: &Message) -> usize {
-        request
-            .get_first_option_as::<BlockValue>(CoapOption::Block2)
-            .map_or(0, |block| block.unwrap().num as usize)
-    }
-
-    async fn get(peer: SocketAddr) -> IoResult<CoapResponse> {
-        let client = UdpCoAPClient::new(peer).await.unwrap();
-        client
-            .send(RequestBuilder::new("/r", Method::Get).build())
-            .await
-    }
-
     #[tokio::test]
     async fn test_block1_size_is_rounded_down() {
         for (configured, block_size) in [(1000, 512), (512, 512), (127, 64), (16, 16)] {
