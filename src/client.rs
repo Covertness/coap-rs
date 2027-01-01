@@ -66,14 +66,17 @@ pub trait ClientTransport: Send + Sync {
     async fn send(&self, buf: &[u8]) -> std::io::Result<usize>;
 }
 
+/// The size of the largest UDP datagram. A smaller buffer would silently cut
+/// off the end of a larger message.
+const RECEIVE_BUFFER_SIZE: usize = 65535;
+
 trait TransportExt {
-    async fn receive_packet(&self) -> IoResult<Option<Packet>>;
+    async fn receive_packet(&self, buf: &mut [u8]) -> IoResult<Option<Packet>>;
 }
 
 impl<T: ClientTransport> TransportExt for T {
-    async fn receive_packet(&self) -> IoResult<Option<Packet>> {
-        let mut buf = [0; 1500];
-        let (nread, address) = self.recv(&mut buf).await?;
+    async fn receive_packet(&self, buf: &mut [u8]) -> IoResult<Option<Packet>> {
+        let (nread, address) = self.recv(buf).await?;
         match Message::from_bytes(&buf[..nread]).ok() {
             Some(message) => Ok(Some(Packet { address, message })),
             None => Ok(None),
@@ -154,6 +157,7 @@ async fn receive_loop<T: ClientTransport + 'static>(
     transport: Weak<T>,
     transport_sync: TransportSynchronizer,
 ) -> std::io::Result<()> {
+    let mut buf = vec![0; RECEIVE_BUFFER_SIZE];
     let err = loop {
         let Some(transport_instance) = transport.upgrade() else {
             // nobody else is listening so we can drop our reference
@@ -162,7 +166,7 @@ async fn receive_loop<T: ClientTransport + 'static>(
         // we do a timeout here to ensure that we do not block forever
         let Ok(recv_res) = time::timeout(
             Duration::from_millis(300),
-            transport_instance.receive_packet(),
+            transport_instance.receive_packet(&mut buf),
         )
         .await
         else {
@@ -2987,5 +2991,46 @@ mod test {
             "recv() must return an error rather than panicking when a scripted \
              response does not fit the caller's buffer, got: {result:?}"
         );
+    }
+
+    /// Answers every datagram with the messages that `reply` returns.
+    async fn spawn_peer(
+        mut reply: impl FnMut(Message) -> Vec<Message> + Send + 'static,
+    ) -> SocketAddr {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0; 65535];
+            while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+                for message in reply(Message::from_bytes(&buf[..n]).unwrap()) {
+                    let bytes = message.to_bytes_unlimited().unwrap();
+                    socket.send_to(&bytes, from).await.unwrap();
+                }
+            }
+        });
+        addr
+    }
+
+    fn piggybacked(request: &Message, payload: Vec<u8>) -> Message {
+        let mut message = Message::new();
+        message.header.set_type(MessageType::Acknowledgement);
+        message.header.code = MessageClass::Response(Status::Content);
+        message.header.message_id = request.header.message_id;
+        message.set_token(request.get_token().to_vec());
+        message.payload = payload;
+        message
+    }
+
+    async fn get(peer: SocketAddr) -> IoResult<CoapResponse> {
+        let client = UdpCoAPClient::new(peer).await.unwrap();
+        client
+            .send(RequestBuilder::new("/r", Method::Get).build())
+            .await
+    }
+
+    #[tokio::test]
+    async fn test_large_datagram_is_not_truncated() {
+        let peer = spawn_peer(|request| vec![piggybacked(&request, vec![7; 3000])]).await;
+        assert_eq!(get(peer).await.unwrap().message.payload, vec![7; 3000]);
     }
 }
