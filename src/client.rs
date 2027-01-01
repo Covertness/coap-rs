@@ -1043,12 +1043,12 @@ impl<T: ClientTransport + 'static> CoAPClient<T> {
         }
 
         let mut block2_state = BlockState::default();
-        let first_etag = etag(request).cloned();
+        let mut first_etag = None;
         loop {
             // Blocks of different representations must not be combined
             // (RFC 7959, section 2.4).
-            if let (Some(first), Some(current)) = (&first_etag, etag(request)) {
-                if first != current {
+            if let Some(current) = etag(request) {
+                if first_etag.get_or_insert_with(|| current.clone()) != current {
                     return Err(Error::new(
                         ErrorKind::InvalidData,
                         "ETag mismatch: resource changed during block transfer",
@@ -3044,6 +3044,23 @@ mod test {
         client
             .send(RequestBuilder::new("/r", Method::Get).build())
             .await
+    }
+
+    #[tokio::test]
+    async fn test_etag_change_after_first_block_without_etag_is_an_error() {
+        let peer = spawn_peer(|request| {
+            let num = block2(&request);
+            let mut reply = piggybacked(&request, vec![num as u8; 64]);
+            let block = BlockValue::new(num, num < 2, 64).unwrap();
+            reply.add_option_as(CoapOption::Block2, block);
+            if num > 0 {
+                reply.add_option(CoapOption::ETag, vec![num as u8]);
+            }
+            vec![reply]
+        })
+        .await;
+        let error = get(peer).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
     }
 
     #[tokio::test]
